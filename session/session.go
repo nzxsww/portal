@@ -50,8 +50,10 @@ type Session struct {
 	once         sync.Once
 }
 
-// New creates a new Session with the provided connection.
-func New(conn *minecraft.Conn, store *Store, loadBalancer LoadBalancer, log internal.Logger) (s *Session, err error) {
+// New creates a new Session with the provided connection. If autoLogin is true, the session will
+// automatically dial the backend server and perform the login handshake. When false, the session is
+// returned before login and the caller must set a Handler and call Login() manually.
+func New(conn *minecraft.Conn, store *Store, loadBalancer LoadBalancer, log internal.Logger, autoLogin bool) (s *Session, err error) {
 	s = &Session{
 		log:   log,
 		conn:  conn,
@@ -82,26 +84,53 @@ func New(conn *minecraft.Conn, store *Store, loadBalancer LoadBalancer, log inte
 	s.server = srv
 
 	s.loginMu.Lock()
-	go func() {
-		defer s.loginMu.Unlock()
-		srvConn, err := s.dial(srv)
-		if err != nil {
-			log.Errorf("failed to dial server %s: %w", srv.Address(), err)
-			return
-		}
+	if autoLogin {
+		go func() {
+			defer s.loginMu.Unlock()
+			srvConn, err := s.dial(srv)
+			if err != nil {
+				log.Errorf("failed to dial server %s: %w", srv.Address(), err)
+				return
+			}
 
-		s.serverConn = srvConn
-		if err = s.login(); err != nil {
-			_ = srvConn.Close()
-			log.Errorf("failed to login to server %s: %w", srv.Address(), err)
-			return
-		}
-		log.Infof("%s has been connected to server %s", conn.IdentityData().DisplayName, srv.Name())
+			s.serverConn = srvConn
+			if err = s.login(); err != nil {
+				_ = srvConn.Close()
+				log.Errorf("failed to login to server %s: %w", srv.Address(), err)
+				return
+			}
+			log.Infof("%s has been connected to server %s", conn.IdentityData().DisplayName, srv.Name())
 
-		s.translator = newTranslator(srvConn.GameData())
-		handlePackets(s)
-	}()
+			s.translator = newTranslator(srvConn.GameData())
+			handlePackets(s)
+		}()
+	}
+	// When autoLogin is false, loginMu remains locked and the caller must call Login() to proceed.
 	return s, nil
+}
+
+// Login performs the login handshake with the backend server. It dials the server, performs the
+// StartGame/DoSpawn handshake, and starts packet handling. The session's Handler is called with
+// HandleStartGame before the StartGame packet is sent to the client.
+// This method blocks until login completes. It must only be called when AutoLogin was false.
+func (s *Session) Login() error {
+	defer s.loginMu.Unlock()
+
+	srvConn, err := s.dial(s.server)
+	if err != nil {
+		return err
+	}
+
+	s.serverConn = srvConn
+	if err = s.login(); err != nil {
+		_ = srvConn.Close()
+		return err
+	}
+
+	s.log.Infof("%s has been connected to server %s", s.conn.IdentityData().DisplayName, s.server.Name())
+	s.translator = newTranslator(srvConn.GameData())
+	handlePackets(s)
+	return nil
 }
 
 // dial dials a new connection to the provided server. It then returns the connection between the proxy and
@@ -109,18 +138,33 @@ func New(conn *minecraft.Conn, store *Store, loadBalancer LoadBalancer, log inte
 func (s *Session) dial(srv *server.Server) (*minecraft.Conn, error) {
 	i := s.conn.IdentityData()
 	i.XUID = ""
-	return minecraft.Dialer{
+	// Use the default/latest protocol to dial the backend, regardless of the client's protocol.
+	// gophertunnel handles protocol conversion between client and server automatically.
+	proto := minecraft.DefaultProtocol
+	s.log.Debugf("dialing %s with protocol %d...", srv.Address(), proto.ID())
+	c, err := minecraft.Dialer{
 		ClientData:   s.conn.ClientData(),
 		IdentityData: i,
+		Protocol:     proto,
 	}.Dial("raknet", srv.Address())
+	if err != nil {
+		s.log.Errorf("dial to %s failed: %v", srv.Address(), err)
+		return nil, err
+	}
+	s.log.Debugf("dial to %s succeeded", srv.Address())
+	return c, nil
 }
 
 // login performs the initial login sequence for the session.
 func (s *Session) login() (err error) {
+	gameData := s.serverConn.GameData()
+	ctx := event.C()
+	s.handler().HandleStartGame(ctx, &gameData)
+
 	var g sync.WaitGroup
 	g.Add(2)
 	go func() {
-		err = s.conn.StartGameTimeout(s.serverConn.GameData(), time.Minute)
+		err = s.conn.StartGameTimeout(gameData, time.Minute)
 		g.Done()
 	}()
 	go func() {
@@ -141,6 +185,14 @@ func (s *Session) waitForLogin() {
 // Conn returns the active connection for the session.
 func (s *Session) Conn() *minecraft.Conn {
 	s.waitForLogin()
+	return s.conn
+}
+
+// EarlyConn returns the underlying minecraft.Conn without waiting for login.
+// The connection is set in the constructor before the login lock is acquired,
+// so it is safe to call before Login(). This is useful for code that needs
+// the player's identity data to set up logging before dialling the backend.
+func (s *Session) EarlyConn() *minecraft.Conn {
 	return s.conn
 }
 

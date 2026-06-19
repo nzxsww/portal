@@ -42,7 +42,7 @@ func main() {
 		logger.Fatalf("unable to load resource packs: %v", err)
 	}
 	for i, pack := range resourcePacks {
-		key, ok := conf.ResourcePacks.EncryptionKeys[pack.UUID()]
+		key, ok := conf.ResourcePacks.EncryptionKeys[pack.UUID().String()]
 		if ok {
 			resourcePacks[i] = pack.WithContentKey(key)
 		}

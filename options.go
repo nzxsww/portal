@@ -24,4 +24,10 @@ type Options struct {
 
 	// Whitelist is used to limit the proxy to only allow certain players to join.
 	Whitelist session.Whitelist
+
+	// AutoLogin controls whether the session automatically logs in to the backend server when a new connection
+	// is accepted. When nil or set to true, auto-login is enabled. When set to bool(false), the session is
+	// returned before the login handshake is completed, allowing the caller to set a Handler on the session
+	// and call Login() manually.
+	AutoLogin *bool
 }

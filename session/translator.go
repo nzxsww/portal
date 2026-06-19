@@ -66,7 +66,7 @@ func (t *translator) translatePacket(pk packet.Packet) {
 		}
 		pk.AbilityData.EntityUniqueID = t.translateUniqueID(pk.AbilityData.EntityUniqueID)
 	case *packet.AddVolumeEntity:
-		pk.EntityRuntimeID = t.translateRuntimeID(pk.EntityRuntimeID)
+		pk.EntityRuntimeID = uint32(t.translateRuntimeID(uint64(pk.EntityRuntimeID)))
 	case *packet.AdventureSettings:
 		pk.PlayerUniqueID = t.translateUniqueID(pk.PlayerUniqueID)
 	case *packet.Animate:
@@ -82,7 +82,7 @@ func (t *translator) translatePacket(pk packet.Packet) {
 		pk.CameraEntityUniqueID = t.translateUniqueID(pk.CameraEntityUniqueID)
 		pk.TargetPlayerUniqueID = t.translateUniqueID(pk.TargetPlayerUniqueID)
 	case *packet.ChangeMobProperty:
-		pk.EntityUniqueID = t.translateRuntimeID(pk.EntityUniqueID)
+		pk.EntityUniqueID = t.translateUniqueID(pk.EntityUniqueID)
 	case *packet.ClientBoundMapItemData:
 		for i, x := range pk.TrackedObjects {
 			if x.Type == protocol.MapObjectTypeEntity {
@@ -111,7 +111,7 @@ func (t *translator) translatePacket(pk packet.Packet) {
 	case *packet.EmoteList:
 		pk.PlayerRuntimeID = t.translateRuntimeID(pk.PlayerRuntimeID)
 	case *packet.Event:
-		pk.EntityRuntimeID = t.translateRuntimeID(pk.EntityRuntimeID)
+		pk.EntityRuntimeID = int64(t.translateRuntimeID(uint64(pk.EntityRuntimeID)))
 		switch data := pk.Event.(type) {
 		case *protocol.MobKilledEvent:
 			data.KillerEntityUniqueID = t.translateUniqueID(data.KillerEntityUniqueID)
@@ -119,8 +119,6 @@ func (t *translator) translatePacket(pk packet.Packet) {
 		case *protocol.BossKilledEvent:
 			data.BossEntityUniqueID = t.translateUniqueID(data.BossEntityUniqueID)
 		case *protocol.PetDiedEvent:
-			data.KillerEntityUniqueID = t.translateUniqueID(data.KillerEntityUniqueID)
-			data.PetEntityUniqueID = t.translateUniqueID(data.PetEntityUniqueID)
 		}
 	case *packet.Interact:
 		pk.TargetEntityRuntimeID = t.translateRuntimeID(pk.TargetEntityRuntimeID)
@@ -153,7 +151,7 @@ func (t *translator) translatePacket(pk packet.Packet) {
 	case *packet.PlayerAction:
 		pk.EntityRuntimeID = t.translateRuntimeID(pk.EntityRuntimeID)
 	case *packet.PlayerAuthInput:
-		if pk.InputData&packet.InputFlagClientPredictedVehicle != 0 {
+		if pk.InputData.Load(packet.InputFlagClientPredictedVehicle) {
 			pk.ClientPredictedVehicle = t.translateUniqueID(pk.ClientPredictedVehicle)
 		}
 	case *packet.PlayerList:
@@ -163,7 +161,7 @@ func (t *translator) translatePacket(pk packet.Packet) {
 	case *packet.RemoveActor:
 		pk.EntityUniqueID = t.translateUniqueID(pk.EntityUniqueID)
 	case *packet.RemoveVolumeEntity:
-		pk.EntityRuntimeID = t.translateRuntimeID(pk.EntityRuntimeID)
+		pk.EntityRuntimeID = uint32(t.translateRuntimeID(uint64(pk.EntityRuntimeID)))
 	case *packet.Respawn:
 		pk.EntityRuntimeID = t.translateRuntimeID(pk.EntityRuntimeID)
 	case *packet.SetActorData:

@@ -21,6 +21,7 @@ type Portal struct {
 	serverRegistry *server.Registry
 	loadBalancer   session.LoadBalancer
 	whitelist      session.Whitelist
+	autoLogin      bool
 }
 
 // New instantiates portal using the provided options and returns it. If some options are not set, default
@@ -36,6 +37,10 @@ func New(opts Options) *Portal {
 	if opts.Whitelist == nil {
 		opts.Whitelist = session.NewSimpleWhitelist(false, []string{})
 	}
+	autoLogin := true
+	if opts.AutoLogin != nil {
+		autoLogin = *opts.AutoLogin
+	}
 	return &Portal{
 		log: opts.Logger,
 
@@ -46,6 +51,7 @@ func New(opts Options) *Portal {
 		serverRegistry: serverRegistry,
 		loadBalancer:   opts.LoadBalancer,
 		whitelist:      opts.Whitelist,
+		autoLogin:      autoLogin,
 	}
 }
 
@@ -103,7 +109,13 @@ func (p *Portal) Accept() (*session.Session, error) {
 		_ = p.Disconnect(c, m)
 		return nil, fmt.Errorf("player is not whitelisted: %s", m)
 	}
-	return session.New(c, p.sessionStore, p.loadBalancer, p.log)
+	return session.New(c, p.sessionStore, p.loadBalancer, p.log, p.autoLogin)
+}
+
+// Listener returns the minecraft listener used by the proxy. It may be nil if Listen() has not been called
+// yet.
+func (p *Portal) Listener() *minecraft.Listener {
+	return p.listener
 }
 
 // Disconnect disconnects a Minecraft Conn passed by first sending a disconnect with the message passed, and

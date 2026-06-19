@@ -3,11 +3,15 @@ package session
 import (
 	"github.com/paroxity/portal/event"
 	"github.com/paroxity/portal/server"
+	"github.com/sandertv/gophertunnel/minecraft"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
 // Handler handles events that are called by a player's session.
 type Handler interface {
+	// HandleStartGame handles the GameData before it is sent to the client in the StartGame packet.
+	// The GameData pointer may be modified in-place to change what the client receives.
+	HandleStartGame(ctx *event.Context, gd *minecraft.GameData)
 	// HandleClientBoundPacket handles a packet that's sent by the session's connected server. ctx.Cancel()
 	// may be called to cancel the packet.
 	HandleClientBoundPacket(ctx *event.Context, pk packet.Packet)
@@ -20,6 +24,9 @@ type Handler interface {
 	// HandleTransfer handles a session being transferred to another server. ctx.Cancel() may be called to
 	// cancel the transfer.
 	HandleTransfer(ctx *event.Context, svr *server.Server)
+	// HandlePostTransfer is called after a server transfer has been completed and the session's server
+	// connection has been swapped. The new server connection is available via Session.ServerConn().
+	HandlePostTransfer()
 	// HandleQuit handles the closing of a session. It is always called when the session is disconnected,
 	// regardless of the reason.
 	HandleQuit()
@@ -33,6 +40,9 @@ type NopHandler struct{}
 // Compile time check to make sure NopHandler implements Handler.
 var _ Handler = (*NopHandler)(nil)
 
+// HandleStartGame ...
+func (NopHandler) HandleStartGame(*event.Context, *minecraft.GameData) {}
+
 // HandleClientBoundPacket ...
 func (NopHandler) HandleClientBoundPacket(*event.Context, packet.Packet) {}
 
@@ -44,6 +54,9 @@ func (NopHandler) HandleServerDisconnect(*event.Context, error) {}
 
 // HandleTransfer ...
 func (NopHandler) HandleTransfer(*event.Context, *server.Server) {}
+
+// HandlePostTransfer ...
+func (NopHandler) HandlePostTransfer() {}
 
 // HandleQuit ...
 func (NopHandler) HandleQuit() {}
