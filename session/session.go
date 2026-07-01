@@ -6,26 +6,33 @@ import (
 	"github.com/google/uuid"
 	"github.com/paroxity/portal/event"
 	"github.com/paroxity/portal/internal"
+	portalprotocol "github.com/paroxity/portal/protocol"
 	"github.com/paroxity/portal/server"
 	"github.com/sandertv/gophertunnel/minecraft"
-	"github.com/sandertv/gophertunnel/minecraft/protocol"
+	goprotocol "github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 	"github.com/scylladb/go-set/b16set"
 	"github.com/scylladb/go-set/i32set"
 	"github.com/scylladb/go-set/i64set"
 	"github.com/scylladb/go-set/strset"
 	"go.uber.org/atomic"
+	"os"
 	"sync"
 	"time"
 )
 
 // Session stores the data for an active session on the proxy.
 type Session struct {
-	*translator
+	*portalprotocol.SessionTranslator
 
-	log   internal.Logger
-	conn  *minecraft.Conn
-	store *Store
+	log    internal.Logger
+	conn   *minecraft.Conn
+	store  *Store
+	trace  *packetTrace
+	chunks debugChunkMode
+
+	protocols *portalprotocol.Chain
+	bridge    *portalprotocol.Bridge
 
 	hMutex sync.RWMutex
 	// h holds the current handler of the session.
@@ -36,12 +43,14 @@ type Session struct {
 	server         *server.Server
 	serverConn     *minecraft.Conn
 	tempServerConn *minecraft.Conn
+	tempBridge     *portalprotocol.Bridge
 
 	entities    *i64set.Set
 	playerList  *b16set.Set
 	effects     *i32set.Set
 	bossBars    *i64set.Set
 	scoreboards *strset.Set
+	entityTypes map[uint64]string
 
 	uuid uuid.UUID
 
@@ -53,20 +62,30 @@ type Session struct {
 // New creates a new Session with the provided connection. If autoLogin is true, the session will
 // automatically dial the backend server and perform the login handshake. When false, the session is
 // returned before login and the caller must set a Handler and call Login() manually.
-func New(conn *minecraft.Conn, store *Store, loadBalancer LoadBalancer, log internal.Logger, autoLogin bool) (s *Session, err error) {
+func New(conn *minecraft.Conn, store *Store, loadBalancer LoadBalancer, log internal.Logger, protocols *portalprotocol.Chain, autoLogin bool) (s *Session, err error) {
+	if protocols == nil {
+		protocols = portalprotocol.DefaultCatalog()
+	}
 	s = &Session{
-		log:   log,
-		conn:  conn,
-		store: store,
+		log:       log,
+		conn:      conn,
+		store:     store,
+		protocols: protocols,
+		trace:     newPacketTrace(),
+		chunks:    newDebugChunkMode(os.Getenv("PORTAL_DEBUG_CHUNKS")),
 
 		entities:    i64set.New(),
 		playerList:  b16set.New(),
 		effects:     i32set.New(),
 		bossBars:    i64set.New(),
 		scoreboards: strset.New(),
+		entityTypes: make(map[uint64]string),
 
 		h:    NopHandler{},
 		uuid: uuid.MustParse(conn.IdentityData().Identity),
+	}
+	if s.chunks.enabled() {
+		log.Infof("debug chunk mode enabled via PORTAL_DEBUG_CHUNKS=%q", os.Getenv("PORTAL_DEBUG_CHUNKS"))
 	}
 
 	store.Store(s)
@@ -87,21 +106,23 @@ func New(conn *minecraft.Conn, store *Store, loadBalancer LoadBalancer, log inte
 	if autoLogin {
 		go func() {
 			defer s.loginMu.Unlock()
-			srvConn, err := s.dial(srv)
+			srvConn, bridge, err := s.dial(srv)
 			if err != nil {
 				log.Errorf("failed to dial server %s: %w", srv.Address(), err)
 				return
 			}
 
 			s.serverConn = srvConn
+			s.bridge = bridge
+			s.SessionTranslator = portalprotocol.NewSessionTranslator(srvConn.GameData())
 			if err = s.login(); err != nil {
 				_ = srvConn.Close()
-				log.Errorf("failed to login to server %s: %w", srv.Address(), err)
+				log.Errorf("failed to login to server %s: %+v", srv.Address(), err)
+				go s.Close()
 				return
 			}
 			log.Infof("%s has been connected to server %s", conn.IdentityData().DisplayName, srv.Name())
 
-			s.translator = newTranslator(srvConn.GameData())
 			handlePackets(s)
 		}()
 	}
@@ -116,63 +137,153 @@ func New(conn *minecraft.Conn, store *Store, loadBalancer LoadBalancer, log inte
 func (s *Session) Login() error {
 	defer s.loginMu.Unlock()
 
-	srvConn, err := s.dial(s.server)
+	srvConn, bridge, err := s.dial(s.server)
 	if err != nil {
 		return err
 	}
 
 	s.serverConn = srvConn
+	s.bridge = bridge
+	s.SessionTranslator = portalprotocol.NewSessionTranslator(srvConn.GameData())
 	if err = s.login(); err != nil {
 		_ = srvConn.Close()
 		return err
 	}
 
 	s.log.Infof("%s has been connected to server %s", s.conn.IdentityData().DisplayName, s.server.Name())
-	s.translator = newTranslator(srvConn.GameData())
 	handlePackets(s)
 	return nil
 }
 
 // dial dials a new connection to the provided server. It then returns the connection between the proxy and
 // that server, along with any error that may have occurred.
-func (s *Session) dial(srv *server.Server) (*minecraft.Conn, error) {
+func (s *Session) dial(srv *server.Server) (*minecraft.Conn, *portalprotocol.Bridge, error) {
 	i := s.conn.IdentityData()
 	i.XUID = ""
-	// Use the default/latest protocol to dial the backend, regardless of the client's protocol.
-	// gophertunnel handles protocol conversion between client and server automatically.
-	proto := minecraft.DefaultProtocol
-	s.log.Debugf("dialing %s with protocol %d...", srv.Address(), proto.ID())
+	protocolID, err := s.resolveServerProtocol(srv)
+	if err != nil {
+		return nil, nil, err
+	}
+	proto, ok := s.protocols.Lookup(protocolID.Int32())
+	if !ok {
+		return nil, nil, errors.New("resolved backend protocol is not registered")
+	}
+
+	cd := s.conn.ClientData()
+	cd.GameVersion = proto.Ver()
+	s.log.Debugf("dialing %s (%s) with protocol %d...", srv.Name(), srv.Address(), proto.ID())
 	c, err := minecraft.Dialer{
-		ClientData:   s.conn.ClientData(),
+		ClientData:   cd,
 		IdentityData: i,
 		Protocol:     proto,
 	}.Dial("raknet", srv.Address())
 	if err != nil {
-		s.log.Errorf("dial to %s failed: %v", srv.Address(), err)
-		return nil, err
+		s.log.Errorf("dial to %s (%s) failed: %v", srv.Name(), srv.Address(), err)
+		return nil, nil, err
 	}
-	s.log.Debugf("dial to %s succeeded", srv.Address())
-	return c, nil
+	srv.SetDetectedProtocol(protocolID)
+	bridge := portalprotocol.NewBridge(s.protocols, portalprotocol.ID(s.conn.Proto().ID()), protocolID)
+	s.log.Debugf("dial to %s (%s) succeeded (backend version: %s, protocol: %d)", srv.Name(), srv.Address(), c.Proto().Ver(), c.Proto().ID())
+	return c, bridge, nil
 }
 
 // login performs the initial login sequence for the session.
 func (s *Session) login() (err error) {
 	gameData := s.serverConn.GameData()
+
+	s.log.Infof("login: server game data: %d items, %d custom blocks, EntityRuntimeID=%d, Dimension=%d, ChunkRadius=%d",
+		len(gameData.Items), len(gameData.CustomBlocks), gameData.EntityRuntimeID, gameData.Dimension, gameData.ChunkRadius)
+	if len(gameData.Dimensions) > 0 {
+		s.log.Infof("login: server provides %d custom dimensions", len(gameData.Dimensions))
+	}
+	if gameData.WorldSpawn != (goprotocol.BlockPos{}) {
+		s.log.Infof("login: world spawn at (%d, %d, %d)", gameData.WorldSpawn[0], gameData.WorldSpawn[1], gameData.WorldSpawn[2])
+	}
+
+	if s.bridge != nil {
+		gameData = portalprotocol.PrepareGameData(s.bridge.ClientID(), s.bridge.BackendID(), gameData)
+	}
+
 	ctx := event.C()
 	s.handler().HandleStartGame(ctx, &gameData)
 
-	var g sync.WaitGroup
+	s.log.Infof("login: after HandleStartGame: Dimensions=%v, UseBlockNetworkIDHashes=%v, Experiments=%v, PropertyData=%v, ChunkRadius=%d, PlayerPermissions=%d",
+		gameData.Dimensions, gameData.UseBlockNetworkIDHashes, len(gameData.Experiments), gameData.PropertyData != nil, gameData.ChunkRadius, gameData.PlayerPermissions)
+
+	var (
+		g        sync.WaitGroup
+		startErr error
+		spawnErr error
+	)
 	g.Add(2)
 	go func() {
-		err = s.conn.StartGameTimeout(gameData, time.Minute)
+		s.log.Debugf("login: calling StartGameClientTimeout (Version=%q, %d items)...", gameData.BaseGameVersion, len(gameData.Items))
+		startErr = portalprotocol.StartGameClientTimeout(s.conn, s.bridge, gameData, time.Minute)
+		if startErr != nil {
+			s.log.Errorf("login: StartGameClientTimeout failed: %v", startErr)
+		} else {
+			s.log.Infof("login: StartGameClientTimeout succeeded")
+		}
 		g.Done()
 	}()
 	go func() {
-		err = s.serverConn.DoSpawnTimeout(time.Minute)
+		spawnErr = s.serverConn.DoSpawnTimeout(time.Minute)
+		if spawnErr != nil {
+			s.log.Errorf("login: DoSpawnTimeout failed: %v", spawnErr)
+		}
 		g.Done()
 	}()
 	g.Wait()
-	return
+	if startErr != nil {
+		return startErr
+	}
+	if spawnErr != nil {
+		return spawnErr
+	}
+	if gameData.EntityRuntimeID != 0 {
+		s.entityTypes[gameData.EntityRuntimeID] = "player:" + s.conn.IdentityData().DisplayName
+	}
+	return nil
+}
+
+func (s *Session) resolveServerProtocol(srv *server.Server) (portalprotocol.ID, error) {
+	if id, err := s.protocols.ResolveProtocol(srv.ConfiguredProtocol(), srv.ConfiguredVersion()); err != nil {
+		return 0, err
+	} else if !id.IsZero() {
+		return id, nil
+	}
+	if detected := srv.DetectedProtocol(); !detected.IsZero() {
+		return detected, nil
+	}
+	if !srv.DiscoverProtocol() {
+		if latest := s.protocols.Latest(); latest != nil {
+			return portalprotocol.ID(latest.ID()), nil
+		}
+		return 0, errors.New("no protocol catalog available for backend resolution")
+	}
+	var errs []error
+	for _, candidate := range s.protocols.CandidateIDsDescending() {
+		proto, ok := s.protocols.Lookup(candidate.Int32())
+		if !ok {
+			continue
+		}
+		cd := s.conn.ClientData()
+		cd.GameVersion = proto.Ver()
+		_, err := minecraft.Dialer{
+			ClientData:   cd,
+			IdentityData: s.conn.IdentityData(),
+			Protocol:     proto,
+		}.Dial("raknet", srv.Address())
+		if err == nil {
+			srv.SetDetectedProtocol(candidate)
+			return candidate, nil
+		}
+		errs = append(errs, err)
+	}
+	if len(errs) == 0 {
+		return 0, errors.New("backend discovery failed without candidates")
+	}
+	return 0, errs[len(errs)-1]
 }
 
 // waitForLogin uses the login mutex to wait for the login to complete. If the player is still logging in, loginMu will
@@ -243,7 +354,7 @@ func (s *Session) Transfer(srv *server.Server) (err error) {
 	s.handler().HandleTransfer(ctx, srv)
 
 	ctx.Continue(func() {
-		conn, err := s.dial(srv)
+		conn, bridge, err := s.dial(srv)
 		if err != nil {
 			return
 		}
@@ -253,6 +364,7 @@ func (s *Session) Transfer(srv *server.Server) (err error) {
 
 		s.serverMu.Lock()
 		s.tempServerConn = conn
+		s.tempBridge = bridge
 		s.serverMu.Unlock()
 
 		var proxyDimension int32
@@ -271,7 +383,7 @@ func (s *Session) Transfer(srv *server.Server) (err error) {
 		for x := int32(-1); x <= 1; x++ {
 			for z := int32(-1); z <= 1; z++ {
 				_ = s.conn.WritePacket(&packet.LevelChunk{
-					Position:      protocol.ChunkPos{chunkX + x, chunkZ + z},
+					Position:      goprotocol.ChunkPos{chunkX + x, chunkZ + z},
 					Dimension:     packet.DimensionNether,
 					SubChunkCount: 1,
 					RawPayload:    emptyChunk(proxyDimension),
@@ -313,6 +425,15 @@ func (s *Session) handler() Handler {
 // Close closes the session and any linked connections/counters.
 func (s *Session) Close() {
 	s.once.Do(func() {
+		if s.trace != nil {
+			if snapshot, ok := s.trace.snapshotAndMarkLogged(); ok {
+				s.log.Errorf("session closing from %s %s", closeCaller(), snapshot)
+			} else {
+				s.log.Errorf("session closing from %s", closeCaller())
+			}
+		} else {
+			s.log.Errorf("session closing from %s", closeCaller())
+		}
 		s.handler().HandleQuit()
 		s.Handle(NopHandler{})
 
@@ -342,6 +463,15 @@ func (s *Session) Disconnect(message string) {
 	s.Close()
 }
 
+func (s *Session) logPacketTrace(prefix string) {
+	if s.trace == nil {
+		return
+	}
+	if snapshot, ok := s.trace.snapshotAndMarkLogged(); ok {
+		s.log.Errorf("%s %s", prefix, snapshot)
+	}
+}
+
 // clearEntities flushes the entities map and despawns the entities for the client.
 func (s *Session) clearEntities() {
 	s.entities.Each(func(id int64) bool {
@@ -354,9 +484,9 @@ func (s *Session) clearEntities() {
 
 // clearPlayerList flushes the playerList map and removes all the entries for the client.
 func (s *Session) clearPlayerList() {
-	var entries = make([]protocol.PlayerListEntry, s.playerList.Size())
+	var entries = make([]goprotocol.PlayerListEntry, s.playerList.Size())
 	s.playerList.Each(func(uid [16]byte) bool {
-		entries = append(entries, protocol.PlayerListEntry{UUID: uid})
+		entries = append(entries, goprotocol.PlayerListEntry{UUID: uid})
 		return true
 	})
 
@@ -369,7 +499,7 @@ func (s *Session) clearPlayerList() {
 func (s *Session) clearEffects() {
 	s.effects.Each(func(i int32) bool {
 		_ = s.conn.WritePacket(&packet.MobEffect{
-			EntityRuntimeID: s.originalRuntimeID,
+			EntityRuntimeID: s.SessionTranslator.OriginalRuntimeID(),
 			Operation:       packet.MobEffectRemove,
 			EffectType:      i,
 		})
@@ -408,5 +538,5 @@ func (s *Session) changeDimension(dimension int32, pos mgl32.Vec3) {
 		Position:  pos,
 	})
 	_ = s.conn.WritePacket(&packet.StopSound{StopAll: true})
-	_ = s.conn.WritePacket(&packet.PlayerAction{ActionType: protocol.PlayerActionDimensionChangeDone})
+	_ = s.conn.WritePacket(&packet.PlayerAction{ActionType: goprotocol.PlayerActionDimensionChangeDone})
 }

@@ -1,14 +1,15 @@
-package session
+package protocol
 
 import (
 	"github.com/sandertv/gophertunnel/minecraft"
-	"github.com/sandertv/gophertunnel/minecraft/protocol"
+	goprotocol "github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 	"go.uber.org/atomic"
 )
 
-// translator represents a data structure which holds the data needed to transfer runtime IDs for a session.
-type translator struct {
+// SessionTranslator carries the state needed to keep entity identities stable
+// while a player connects, plays, and transfers between backend servers.
+type SessionTranslator struct {
 	originalRuntimeID uint64
 	originalUniqueID  int64
 
@@ -16,26 +17,35 @@ type translator struct {
 	currentUniqueID  atomic.Int64
 }
 
-// newTranslator creates a new translator based off of the provided GameData from the initial server.
-func newTranslator(data minecraft.GameData) *translator {
-	return &translator{
+// NewSessionTranslator creates a translator from the initial game data.
+func NewSessionTranslator(data minecraft.GameData) *SessionTranslator {
+	return &SessionTranslator{
 		originalRuntimeID: data.EntityRuntimeID,
 		originalUniqueID:  data.EntityUniqueID,
-
-		currentRuntimeID: *atomic.NewUint64(data.EntityRuntimeID),
-		currentUniqueID:  *atomic.NewInt64(data.EntityUniqueID),
+		currentRuntimeID:  *atomic.NewUint64(data.EntityRuntimeID),
+		currentUniqueID:   *atomic.NewInt64(data.EntityUniqueID),
 	}
 }
 
-// updateTranslatorData updates the translator with the runtime IDs from a new server.
-func (t *translator) updateTranslatorData(data minecraft.GameData) {
+// UpdateGameData updates the translator with the runtime IDs from a new server.
+func (t *SessionTranslator) UpdateGameData(data minecraft.GameData) {
 	t.currentRuntimeID.Store(data.EntityRuntimeID)
 	t.currentUniqueID.Store(data.EntityUniqueID)
 }
 
-// translatePacket translates the runtime IDs in packets sent by the client and the connected server. If this
-// process is not done, weird things would happen visually on the client.
-func (t *translator) translatePacket(pk packet.Packet) {
+// OriginalRuntimeID returns the player's original runtime ID from the first backend.
+func (t *SessionTranslator) OriginalRuntimeID() uint64 {
+	return t.originalRuntimeID
+}
+
+// OriginalUniqueID returns the player's original unique ID from the first backend.
+func (t *SessionTranslator) OriginalUniqueID() int64 {
+	return t.originalUniqueID
+}
+
+// TranslatePacket rewrites runtime IDs and entity metadata so the client keeps
+// seeing a stable self-reference across version and server boundaries.
+func (t *SessionTranslator) TranslatePacket(pk packet.Packet) {
 	switch pk := pk.(type) {
 	case *packet.ActorEvent:
 		pk.EntityRuntimeID = t.translateRuntimeID(pk.EntityRuntimeID)
@@ -85,7 +95,7 @@ func (t *translator) translatePacket(pk packet.Packet) {
 		pk.EntityUniqueID = t.translateUniqueID(pk.EntityUniqueID)
 	case *packet.ClientBoundMapItemData:
 		for i, x := range pk.TrackedObjects {
-			if x.Type == protocol.MapObjectTypeEntity {
+			if x.Type == goprotocol.MapObjectTypeEntity {
 				x.EntityUniqueID = t.translateUniqueID(x.EntityUniqueID)
 				pk.TrackedObjects[i] = x
 			}
@@ -113,18 +123,18 @@ func (t *translator) translatePacket(pk packet.Packet) {
 	case *packet.Event:
 		pk.EntityRuntimeID = int64(t.translateRuntimeID(uint64(pk.EntityRuntimeID)))
 		switch data := pk.Event.(type) {
-		case *protocol.MobKilledEvent:
+		case *goprotocol.MobKilledEvent:
 			data.KillerEntityUniqueID = t.translateUniqueID(data.KillerEntityUniqueID)
 			data.VictimEntityUniqueID = t.translateUniqueID(data.VictimEntityUniqueID)
-		case *protocol.BossKilledEvent:
+		case *goprotocol.BossKilledEvent:
 			data.BossEntityUniqueID = t.translateUniqueID(data.BossEntityUniqueID)
-		case *protocol.PetDiedEvent:
+		case *goprotocol.PetDiedEvent:
 		}
 	case *packet.Interact:
 		pk.TargetEntityRuntimeID = t.translateRuntimeID(pk.TargetEntityRuntimeID)
 	case *packet.InventoryTransaction:
 		switch data := pk.TransactionData.(type) {
-		case *protocol.UseItemOnEntityTransactionData:
+		case *goprotocol.UseItemOnEntityTransactionData:
 			data.TargetEntityRuntimeID = t.translateRuntimeID(data.TargetEntityRuntimeID)
 		}
 	case *packet.MobArmourEquipment:
@@ -175,7 +185,7 @@ func (t *translator) translatePacket(pk packet.Packet) {
 		pk.EntityRuntimeID = t.translateRuntimeID(pk.EntityRuntimeID)
 	case *packet.SetScore:
 		for i := range pk.Entries {
-			if pk.Entries[i].IdentityType != protocol.ScoreboardIdentityFakePlayer {
+			if pk.Entries[i].IdentityType != goprotocol.ScoreboardIdentityFakePlayer {
 				pk.Entries[i].EntityUniqueID = t.translateUniqueID(pk.Entries[i].EntityUniqueID)
 			}
 		}
@@ -222,55 +232,52 @@ func (t *translator) translatePacket(pk packet.Packet) {
 	}
 }
 
-// translateRuntimeID returns the correct entity runtime ID for the client to function properly.
-func (t *translator) translateRuntimeID(id uint64) uint64 {
+func (t *SessionTranslator) translateRuntimeID(id uint64) uint64 {
 	original := t.originalRuntimeID
 	current := t.currentRuntimeID.Load()
-
-	if original == id {
+	switch {
+	case original == id:
 		return current
-	} else if current == id {
+	case current == id:
 		return original
+	default:
+		return id
 	}
-	return id
 }
 
-// translateUniqueID returns the correct entity unique ID for the client to function properly.
-func (t *translator) translateUniqueID(id int64) int64 {
+func (t *SessionTranslator) translateUniqueID(id int64) int64 {
 	original := t.originalUniqueID
 	current := t.currentUniqueID.Load()
-
-	if original == id {
+	switch {
+	case original == id:
 		return current
-	} else if current == id {
+	case current == id:
 		return original
+	default:
+		return id
 	}
-	return id
 }
 
-// translateEntityLink returns the correct entity link for the client to function properly.
-func (t *translator) translateEntityLink(x protocol.EntityLink) protocol.EntityLink {
+func (t *SessionTranslator) translateEntityLink(x goprotocol.EntityLink) goprotocol.EntityLink {
 	x.RiddenEntityUniqueID = t.translateUniqueID(x.RiddenEntityUniqueID)
 	x.RiderEntityUniqueID = t.translateUniqueID(x.RiderEntityUniqueID)
 	return x
 }
 
-// translateEntityMetadata returns the correct entity metadata for the client to function properly. It translates the
-// entity IDs to make sure there are no conflicts after transferring servers.
-func (t *translator) translateEntityMetadata(x map[uint32]interface{}) map[uint32]interface{} {
+func (t *SessionTranslator) translateEntityMetadata(x map[uint32]interface{}) map[uint32]interface{} {
 	for k, v := range x {
 		switch k {
-		case 5: // Owner ID
+		case 5:
 			x[5] = t.translateUniqueID(v.(int64))
-		case 6: // Target ID
+		case 6:
 			x[6] = t.translateUniqueID(v.(int64))
-		case 17: // Shooter ID
+		case 17:
 			x[17] = t.translateUniqueID(v.(int64))
-		case 37: // Leash holder ID
+		case 37:
 			x[37] = t.translateUniqueID(v.(int64))
-		case 88: // Player agent ID
+		case 88:
 			x[88] = t.translateUniqueID(v.(int64))
-		case 124: // Base Runtime ID
+		case 124:
 			x[124] = t.translateRuntimeID(v.(uint64))
 		}
 	}

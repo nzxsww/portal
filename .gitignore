@@ -5,3 +5,13 @@
 resource_packs/
 config.json
 *.log
+portal.exe
+portal.exe~
+portal_test.exe
+portal_test.exe~
+examples/examples.exe
+portal_stdout.txt
+portal_stderr.txt
+
+# Environment
+.env

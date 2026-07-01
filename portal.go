@@ -3,6 +3,7 @@ package portal
 import (
 	"fmt"
 	"github.com/paroxity/portal/internal"
+	"github.com/paroxity/portal/protocol"
 	"github.com/paroxity/portal/server"
 	"github.com/paroxity/portal/session"
 	"github.com/sandertv/gophertunnel/minecraft"
@@ -22,6 +23,7 @@ type Portal struct {
 	loadBalancer   session.LoadBalancer
 	whitelist      session.Whitelist
 	autoLogin      bool
+	protocols      *protocol.Chain
 }
 
 // New instantiates portal using the provided options and returns it. If some options are not set, default
@@ -41,6 +43,9 @@ func New(opts Options) *Portal {
 	if opts.AutoLogin != nil {
 		autoLogin = *opts.AutoLogin
 	}
+	if opts.Protocols == nil {
+		opts.Protocols = protocol.DefaultCatalog()
+	}
 	return &Portal{
 		log: opts.Logger,
 
@@ -52,6 +57,7 @@ func New(opts Options) *Portal {
 		loadBalancer:   opts.LoadBalancer,
 		whitelist:      opts.Whitelist,
 		autoLogin:      autoLogin,
+		protocols:      opts.Protocols,
 	}
 }
 
@@ -73,6 +79,11 @@ func (p *Portal) ServerRegistry() *server.Registry {
 // LoadBalancer returns the load balancer that handles the server a player joins when they first connect to the proxy.
 func (p *Portal) LoadBalancer() session.LoadBalancer {
 	return p.loadBalancer
+}
+
+// Protocols returns the protocol catalog used by the proxy.
+func (p *Portal) Protocols() *protocol.Chain {
+	return p.protocols
 }
 
 // SetLoadBalancer sets the load balancer that handles the server a player joins when they first connect to the proxy.
@@ -100,16 +111,17 @@ func (p *Portal) Accept() (*session.Session, error) {
 		return nil, fmt.Errorf("no active listener")
 	}
 	conn, err := p.listener.Accept()
-	p.Logger().Debugf("accepted connection")
 	if err != nil {
 		return nil, err
 	}
 	c := conn.(*minecraft.Conn)
+	p.Logger().Debugf("accepted connection (version %s)", c.ClientData().GameVersion)
+
 	if ok, m := p.whitelist.Authorize(c); !ok {
 		_ = p.Disconnect(c, m)
 		return nil, fmt.Errorf("player is not whitelisted: %s", m)
 	}
-	return session.New(c, p.sessionStore, p.loadBalancer, p.log, p.autoLogin)
+	return session.New(c, p.sessionStore, p.loadBalancer, p.log, p.protocols, p.autoLogin)
 }
 
 // Listener returns the minecraft listener used by the proxy. It may be nil if Listen() has not been called

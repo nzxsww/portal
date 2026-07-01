@@ -1,0 +1,683 @@
+DEBU[20:32:59] [S→C #1] *packet.BiomeDefinitionList: ID=122 
+DEBU[20:32:59] [S→C #2] *packet.AvailableActorIdentifiers: ID=119 
+DEBU[20:32:59] [S→C #3] *packet.SetSpawnPosition: ID=43     
+DEBU[20:32:59] [S→C #4] *packet.SetTime: ID=10              
+DEBU[20:32:59] [S→C #5] *packet.SetDifficulty: ID=60        
+ERRO[20:32:59] [C→S] closing session. trace: last C→S read=*packet.PlayerAuthInput(ID=144), last C→S translated=*packet.PlayerAuthInput(ID=144) -> *packet.PlayerAuthInput(ID=144), last C→S written=*packet.PlayerAuthInput(ID=144), last S→C read=*packet.SetActorData(ID=39), last S→C translated=*packet.SetActorData(ID=39) -> *proto924.SetActorData(ID=39), last S→C written=*proto924.SetActorData(ID=39) 
+ERRO[20:32:59] [C→S] failed to read packet from connection: read packet minecraft [::]:19132->127.0.0.1:53648: context canceled 
+ERRO[20:32:59] [S→C #251] failed to read packet from server lobby: read packet minecraft 127.0.0.1:65147->127.0.0.1:19140: use of closed network connection 
+Show more
+20:33
+Used skill 1 time
+El experimento sirvió: ya no estamos discutiendo en abstracto, ahora sabemos qué hipótesis cayó y cuál queda viva.Conclusión
+
+Esta prueba descarta bastante bien que el problema fueran EntityProperties y Tick.
+El cliente sigue cayéndose incluso cuando el último paquete escrito ya no es el moderno, sino el wrapper *proto924.SetActorData.
+O sea: la hipótesis “el formato extra del SetActorData moderno rompe al 924” no quedó confirmada.
+Qué Sí Demuestra Este Log
+
+El downgrade nuevo sí se está usando:
+last S→C translated=*packet.SetActorData(ID=39) -> *proto924.SetActorData(ID=39)
+last S→C written=*proto924.SetActorData(ID=39)
+Aun así, el cierre ocurre en el mismo punto.
+Entonces el sospechoso ahora se reduce a:
+el contenido de EntityMetadata dentro de SetActorData
+o la secuencia/orden de paquetes alrededor de ese SetActorData
+Dato Importante
+
+Desaparecieron las líneas [S→C][924] SetActorData ... porque ese logger solo estaba mirando *packet.SetActorData, no *proto924.SetActorData.
+O sea: al arreglar el wrapper, perdimos justo la visibilidad que necesitábamos sobre el contenido del paquete degradado.
+Hipótesis Actual
+
+El problema más probable ya no es “campos extra”.
+El problema más probable es:
+alguna entrada concreta de EntityMetadata
+o que ese SetActorData está llegando para una entidad/tipo/estado que 924 no tolera así
+Siguiente Paso Correcto
+
+No haría otro fix todavía.
+Haría una instrumentación mínima nueva para:
+loguear también *proto924.SetActorData
+imprimir su runtime
+imprimir claves y tipos de metadata
+y, si podemos, identificar qué entidad recibió ese runtime justo antes (AddActor o AddPlayer)
+Por Qué Ese Es El Paso Bueno
+
+Si vuelve a aparecer el mismo paquete con la misma metadata, podremos aislar qué campo concreto rompe.
+Si además vemos qué entidad corresponde al runtime=3, la metadata deja de ser “números” y pasa a tener contexto real.
+En Una Frase
+
+Cerramos esta subhipótesis: no eran los campos extra del SetActorData; ahora el foco está en la metadata degradada o en la entidad a la que pertenece.
+Si quieres, sigo con ese paso exacto: volver a instrumentar el contenido del *proto924.SetActorData y además registrar qué AddActor/AddPlayer creó el runtime=3.
+
+si
+20:34
+Usage Limit Reached
+Your remaining usage is not sufficient to complete this request. To maintain a smooth experience, we recommend adding more usage or connecting to other AI services. When you retry, previously generated usage will not be charged again.
+Abnormally stopped
+si
+20:37
+Model request failed. Click the arrow on the right to expand the provider's error details for troubleshooting.
+
+Abnormally stopped
+si
+20:38
+Thought
+Voy a ajustar la instrumentación para que también capture *proto924.SetActorData y asocie cada runtime con su tipo de entidad al crearse.
+
+Read 9 files, Searched files 1 time
+Se agregó rastreo de tipos de entidad (AddActor/AddPlayer/AddItemActor) para correlacionar runtime IDs con nombre de entidad en logs de SetActorData. Se actualizó debugClientBoundPacket para que detecte tanto *packet.SetActorData como *proto924.SetActorData mediante reflection, y loguee el nombre de la entidad asociada. Luego se validó con go test ./session y go test ./... en verde.
+Thought
+Hecho
+
+Los cambios están listos. Ahora al conectar el cliente 924 deberías ver:
+
+Logs nuevos de entidades
+
+Cada vez que el servidor mande un AddActor o AddPlayer, el proxy registrará el runtime -> tipo. Esto aparece implícitamente en los SetActorData siguientes.
+Logs nuevos de SetActorData
+
+En vez de solo SetActorData runtime=3 ..., ahora deberías ver:
+
+Plain Text
+
+DEBU[xx:xx:xx] [S→C][924] *proto924.SetActorData runtime=3 entity=minecraft:skeleton metadata=11 [0:int64, ...]
+Eso incluye:
+runtime (siempre presente)
+entity=... (el tipo de entidad que se creó con ese runtime, si se pudo rastrear)
+claves y tipos de metadata
+Lo que nos va a decir
+
+Si vemos entity=minecraft:skeleton, entity=player:MatyMC4859, etc., sabremos exactamente a qué entidad pertenece ese SetActorData.
+Si el tipo de entidad es inesperado o la metadata tiene claves/tipos raros para ese tipo, tendremos el foco preciso.
+Cómo probar
+
+Levanta el proxy
+Conecta el cliente 1.26.2
+Pégame:
+los [S→C][924] *proto924.SetActorData ... que aparezcan
+especialmente el último antes del cierre
+y la línea trace: que ya teníamos
+Artifacts
+3 files changed
++44
+-5
+DEBU[20:41:59] [S→C #1] *packet.BiomeDefinitionList: ID=122 
+DEBU[20:41:59] [S→C #2] *packet.AvailableActorIdentifiers: ID=119 
+DEBU[20:41:59] [S→C #3] *packet.SetSpawnPosition: ID=43     
+DEBU[20:41:59] [S→C #4] *packet.SetTime: ID=10              
+DEBU[20:41:59] [S→C #5] *packet.SetDifficulty: ID=60        
+ERRO[20:41:59] [C→S] closing session. trace: last C→S read=*packet.PlayerAuthInput(ID=144), last C→S translated=*packet.PlayerAuthInput(ID=144) -> *packet.PlayerAuthInput(ID=144), last C→S written=*packet.PlayerAuthInput(ID=144), last S→C read=*packet.SetActorData(ID=39), last S→C translated=*packet.SetActorData(ID=39) -> *proto924.SetActorData(ID=39), last S→C written=*proto924.SetActorData(ID=39) 
+ERRO[20:41:59] [C→S] failed to read packet from connection: read packet minecraft [::]:19132->127.0.0.1:53648: context canceled 
+ERRO[20:41:59] [S→C #244] failed to read packet from server lobby: read packet minecraft 127.0.0.1:50971->127.0.0.1:19140: use of closed network connection 
+Show more
+20:42
+Thought
+No apareció ningún [S→C][924] en los logs, así que el debugClientBoundPacket no está llegando a loguear el *proto924.SetActorData. Voy a verificar que la instrumentación quedó bien cableada.
+
+Read 3 files
+Encontré el bug. La función extractActorDataFields usa una aserción de tipo directa:
+
+
+Go
+
+metadata, metaOk := metaField.Interface().(map[uint32]any)
+El problema es que proto924.SetActorData.EntityMetadata está declarado como goprotocol.EntityMetadata (un tipo nombrado map[uint32]interface{}). Go no permite aserciones de tipo de un tipo nombrado a su tipo subyacente directo — fallan silenciosamente. Por eso debugClientBoundPacket devuelve ok=false y nunca loguea.
+
+La solución: usar reflection para iterar el map en vez de asertar el tipo. Corrijo ahora.
+
+Se corrigió extractActorDataFields para iterar el mapa de metadata via reflection en vez de usar type assertion directa, que fallaba por ser goprotocol.EntityMetadata un tipo nombrado. Se validó con go test ./session y go test ./...
+Thought
+Corregido
+
+El bug era que extractActorDataFields usaba una aserción de tipo directa:
+
+
+Go
+
+metadata, metaOk := metaField.Interface().(map[uint32]any)
+Pero proto924.SetActorData.EntityMetadata está declarado como:
+
+
+Go
+
+type EntityMetadata map[uint32]interface{}
+Eso es un tipo nombrado. En Go, una aserción .(map[uint32]any) solo funciona si el valor dinámico es idéntico al tipo destino — y un tipo nombrado no es idéntico a su tipo subyacente. La aserción fallaba silenciosamente, debugClientBoundPacket nunca llegaba al Debugf.
+
+Solución: reemplazar la aserción con iteración via reflection en extractActorDataFields, que sí funciona para cualquier tipo de mapa nombrado.
+
+Prueba otra vez
+
+Levanta el proxy
+Conecta el cliente 1.26.2
+Ahora sí deberían aparecer las líneas [S→C][924] *proto924.SetActorData runtime=... entity=... metadata=... [...]
+Pégame los logs cuando aparezcan, sobre todo el último antes del cierre.
+
+Artifacts
+1 file changed
++13
+-2
+DEBU[20:44:13] [S→C #1] *packet.BiomeDefinitionList: ID=122 
+DEBU[20:44:13] [S→C #2] *packet.AvailableActorIdentifiers: ID=119 
+DEBU[20:44:13] [S→C #3] *packet.SetSpawnPosition: ID=43     
+DEBU[20:44:13] [S→C #4] *packet.SetTime: ID=10              
+DEBU[20:44:13] [S→C #5] *packet.SetDifficulty: ID=60        
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=11 [0:int64, 1:int32, 3:uint8, 4:string, 7:int16, 37:int64, 38:float32, 42:int16, 53:float32, 54:float32, 81:uint8] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+DEBU[20:44:13] [S→C][924] *proto924.SetActorData runtime=11 metadata=1 [7:int16] 
+ERRO[20:44:13] [C→S] closing session. trace: last C→S read=*packet.PlayerAuthInput(ID=144), last C→S translated=*packet.PlayerAuthInput(ID=144) -> *packet.PlayerAuthInput(ID=144), last C→S written=*packet.PlayerAuthInput(ID=144), last S→C read=*packet.SetActorData(ID=39), last S→C translated=*packet.SetActorData(ID=39) -> *proto924.SetActorData(ID=39), last S→C written=*proto924.SetActorData(ID=39) 
+ERRO[20:44:13] [C→S] failed to read packet from connection: read packet minecraft [::]:19132->127.0.0.1:53648: context canceled 
+ERRO[20:44:13] [S→C #240] failed to read packet from server lobby: read packet minecraft 127.0.0.1:62175->127.0.0.1:19140: use of closed network connection 
+Show more
+20:44
+Thought
+YA era hora de reconocerlo: el foco en SetActorData está mal.
+
+Por Qué
+
+Probamos tres configuraciones distintas:
+
+sin wrapper → crash en SetActorData
+con wrapper (sin EntityProperties + Tick) → crash en SetActorData
+con wrapper + reflection → crash en SetActorData
+El punto de crash no se movió.
+
+Eso no es un síntoma de que SetActorData sea la causa, sino de que el crash ocurre siempre alrededor de ese paquete sin importar qué hagamos con él.
+
+La hipótesis nueva
+
+SetActorData no rompe al cliente. El cliente ya va roto cuando llega ese paquete.
+
+El problema real probablemente está entre el paquete #5 (SetDifficulty) y el primer SetActorData.
+
+Hay muchos paquetes en ese gap que no estamos viendo con solo 5 líneas de log (#1 a #5).
+
+Lo que falta El gap entre #5 y el SetActorData puede incluir:
+
+AddPlayer (el propio jugador)
+
+AddActor (entidades cercanas)
+
+ChunkRadiusUpdated
+
+PlayStatus (spawn)
+
+MovePlayer
+
+UpdateAttributes
+
+StartGame (el real del server, no el del login)
+
+y más
+
+Si alguno de esos no se tradujo bien a 924, el cliente queda en un estado inválido y se desconecta cuando llega el siguiente paquete (que casualmente sería SetActorData).
+
+Lo que hay que hacer ahora
+
+Aumentar la visibilidad en ese gap.
+
+La opción más simple: loguear todos los paquetes S→C durante los primeros 2 segundos después del login, no solo los 5 primeros.
+
+Asked user
+Buena idea. Vamos a comparar directamente la estructura de SetActorData entre las dos versiones dentro de gophertunnel, en vez de seguir especulando.
+
+Read 1 file, Searched files 1 time
+Exacto — ahí está la respuesta. Hay dos versiones de gophertunnel en el módulo cache:
+
+v1.54.1-0.20260215091226-4f4f52e4a6ca (que estuvimos leyendo en estas sesiones)
+
+v1.56.2 (la que usa go.mod)
+
+La pregunta del millón es: ¿cambió SetActorData entre esas versiones? Vamos a verlo.
+
+Read 1 file, Searched files 2 times
+Son idénticos. El struct y el Marshal son exactamente iguales en ambas versiones. Vamos a comprobar si la diferencia está en cómo gophertunnel serializa esos campos para cada protocolo, no en el struct en sí.
+
+Read 3 files
+SetActorData es idéntico entre ambas versiones de gophertunnel. La diferencia real no está en el struct, sino en cómo gophertunnel serializa los campos para cada protocolo. Vamos a buscar los Protocol implementations.
+
+Read 1 file, Searched files 4 times
+975 es el nativo en gophertunnel v1.56.2. Ahora busco cómo maneja la versión 924 (si hay un built-in o si se hace desde afuera como en nuestro proyecto).
+
+Read 1 file, Searched files 2 times
+Ahí está la clave. La versión vieja (v1.54.1) tenía CurrentProtocol = 924 y CurrentVersion = "1.26.0". La nueva (v1.56.2) tiene CurrentProtocol = 975. La diferencia entre versiones no está en el struct de SetActorData, pero igual revisemos cómo serializa cada una la EntityMetadata.
+
+Read 2 files, Searched files 3 times
+¡Diferencia encontrada! Las firmas son distintas. La vieja versión toma *map[uint32]any, la nueva toma *EntityMetadata. Veamos si el contenido del método también cambió.
+
+Read 2 files
+El contenido de los métodos es idéntico. Solo cambió el tipo de la firma. La serialización wire de EntityMetadata no cambió entre 924 y 975.
+
+Pero el razonamiento del usuario es acertado: no tiene sentido adivinar. Podemos comparar todos los paquetes que cambiaron entre las dos versiones de gophertunnel de una vez. La versión vieja tiene CurrentProtocol=924 y la nueva CurrentProtocol=975. Cualquier struct de paquete que difiera entre las dos es un candidato legítimo.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Thought
+La respuesta del search agent es clave: solo 3 paquetes cambian entre 924 y 975 en gophertunnel. SetActorData no es uno de ellos. El problema probablemente está en otro lugar. Revisemos los 3 que sí cambian y cómo los maneja proto924.
+
+Read 1 file
+Buen hallazgo del search agent. Ahora revisemos los 3 que difieren: StartGame, SetSpawnPosition y cambios de ID en los paquetes. Si SetSpawnPosition tiene un struct distinto y no lo adaptamos, podría ser el culpable.
+
+Read 1 file, Searched files 4 times
+Los nombres de IDs son iguales. Ahora compruebo si los valores enteros de esos IDs cambiaron entre versiones.
+
+Read 2 files
+Los IDs de paquetes compartidos (1-229) son idénticos. Ahora reviso directamente SetSpawnPosition y StartGame para ver si las diferencias de struct están en campos que serializamos mal.
+
+Read 3 files
+¡Encontré el cambio clave! SetSpawnPosition.Marshal usa UBlockPos en 924 y BlockPos en 975. Eso es un cambio de formato de serialización en el wire. Reviso si el writer 924 lo corrige.
+
+Read 1 file
+En 924, el Marshal de SetSpawnPosition llama io.UBlockPos(). En 975 llama io.BlockPos(). El writer 924 solo sobreescribe BlockPos, pero si el Marshal usa UBlockPos, no pasa por la sobreescritura y se serializa en otro formato. Revisemos qué hace UBlockPos.
+
+Read 4 files, Searched files 6 times
+Bingo. Encontré una diferencia crucial en StartGame:
+
+924: ForceExperimentalGameplay bool
+
+975: ForceExperimentalGameplay protocol.Optional[bool]
+
+Eso cambia el formato en el wire. Veamos cómo lo serializa.
+
+Read 1 file
+¡Encontrada! En Marshal de StartGame:
+
+924: io.Bool(&pk.ForceExperimentalGameplay)
+
+975: protocol.OptionalFunc(io, &pk.ForceExperimentalGameplay, io.Bool)
+
+El formato en el wire es completamente distinto: en 975 se escribe como Optional[bool] (presencia + valor), en 924 como bool pelado. Reviso si el downgrade de StartGame en proto924 lo corrige.
+
+Reading files...
+
+
+lee proyect-old-conversation y proyect-old-conversation2 para saber que estabamos haciendo
+21:08
+Thought
+Voy a ubicar esos archivos y leerlos para reconstruir el contexto de lo que estaban haciendo antes.
+
+Searched files 2 times
+Ya encontré ambos archivos en la raíz del proyecto; ahora los leo y te resumo exactamente en qué punto quedaron.
+
+Read 2 files
+Sí, ya los leí: proyect-old-conversation.txt y proyect-old-conversation2.txt.
+
+En Qué Estaban
+
+Estaban convirtiendo portal en un proxy Bedrock multi-versión serio, estilo ViaVersion pero adaptado a Go.
+La meta era dejar una base escalable para soportar varias versiones sin meter hacks repartidos por main o session.
+La primera versión seria debía quedar con arquitectura nueva + compatibilidad real 924 <-> 975.
+Lo Que Ya Habían Hecho
+
+Rehicieron la arquitectura multi-versión alrededor de un catálogo central y un bridge por sesión.
+Quitaron la dependencia de Next manual entre protocolos.
+Agregaron metadata de versión por backend, discovery de protocolo backend y path de traducción explícito.
+Sacaron el hack de StartGame del ejemplo y lo movieron a una capa de bootstrap/login más limpia.
+Dejaron tests en verde con go test ./....
+En Qué Punto Quedó La Depuración
+
+Después de la refactorización, el problema real seguía siendo que un cliente 924 entra, hace login/spawn, y se cierra poco después al conectarse a un backend 975.
+Instrumentaron mucho el flujo y vieron que el último paquete visible antes del cierre era SetActorData.
+Luego comprobaron que enfocarse en SetActorData era probablemente una pista falsa:
+probaron wrapper/downgrade,
+quitaron campos modernos,
+mejoraron logs,
+y el cierre seguía ocurriendo en el mismo punto.
+La conclusión fue: SetActorData probablemente no es la causa, sino el paquete que llega cuando el cliente ya quedó en estado inválido por algo anterior.
+Hallazgo Más Importante
+
+Compararon diferencias reales entre protocolos/serialización y encontraron sospechosos más fuertes que SetActorData.
+El hallazgo clave fue en StartGame:
+en 924, ForceExperimentalGameplay va como bool
+en 975, va como Optional[bool]
+Eso implica una diferencia real de formato wire.
+También apareció una diferencia relevante en SetSpawnPosition:
+924 usa UBlockPos
+975 usa BlockPos
+O sea, la hipótesis pasó de “rompe SetActorData” a “estamos serializando mal algún paquete crítico de login/bootstrap, especialmente StartGame o SetSpawnPosition”.
+Resumen Corto
+
+La arquitectura base multi-versión ya quedó bastante armada.
+El problema activo era compatibilidad real 924 -> 975 después del spawn.
+El foco más reciente ya no era SetActorData, sino revisar si el downgrade de StartGame y posiblemente SetSpawnPosition estaba corrigiendo de verdad las diferencias wire entre 924 y 975.
+Siguiente Paso Natural
+
+Revisar el downgrade de StartGame en proto924 para confirmar si adapta correctamente ForceExperimentalGameplay.
+Revisar también SetSpawnPosition por la diferencia UBlockPos vs BlockPos.
+Si quieres, hago eso ahora mismo y te digo exactamente en qué archivo/función habría que tocar.
+si hazlo y confirma que no ayan mas diferencias entre las versiones de dragonfly
+21:20
+Used skill 1 time
+Voy a verificarlo de forma sistemática: primero comparo las diferencias reales 924 <-> 975 en las dependencias tipo Dragonfly/gophertunnel, y en paralelo reviso si proto924 ya corrige todas las que sí importan en el wire.
+
+Read 1 file, Searched files 2 times
+Ya confirmé que el proyecto usa gophertunnel v1.56.2; ahora reviso dos frentes: qué corrige hoy proto924 en el repo y qué diferencias reales existen en los paquetes/serialización entre la versión vieja base 924 y la actual 975.
+
+Read 4 files
+Encontré una posible contradicción importante en el propio repo: proto924/packet.go afirma que StartGame es “idéntico”, pero la investigación previa apuntaba a diferencias wire reales. Voy a comprobarlo contra el código fuente de las versiones en caché, no contra comentarios.
+
+Searched files 5 times, Ran 1 command
+Ya ubiqué ambas versiones en el módulo cache. Ahora hago una verificación concreta de los archivos que afectan el wire de login/spawn y después una pasada más amplia para confirmar si hay más diferencias relevantes entre ambas bases.
+
+Read 4 files
+Las dos diferencias que ya sospechábamos quedaron confirmadas en el código fuente real: StartGame y SetSpawnPosition no son idénticos entre 924 y 975. Ahora hago una comparación amplia para no quedarnos con solo esos dos casos.
+
+Ran 2 commands
+La pasada por hashes confirma algo importante: no son solo dos archivos distintos, cambió bastante superficie entre ambas versiones. Para no darte una falsa seguridad, lanzo una comparación enfocada en diferencias con impacto wire real y no en comentarios o refactors.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Thought
+La comparación amplia ya dio resultado: sí hay más diferencias wire relevantes además de StartGame y SetSpawnPosition. Ahora verifico cuáles de esas ya cubre el repo y cuáles siguen faltando en proto924.
+
+Read 1 file, Searched files 2 times
+Ya puedo separar una cosa útil de otra: varias diferencias nuevas sí existen, pero no todas requieren wrapper dedicado. Algunas ya quedan absorbidas por el reader/writer 924 del repo; el siguiente paso es distinguir exactamente cuáles siguen sin cubrir.
+
+Read 4 files
+Hallazgos
+
+Crítico: StartGame no es idéntico entre 924 y 975. En 924, ForceExperimentalGameplay es bool y WorldSpawn se serializa con UBlockPos; en 975, pasa a Optional[bool] y BlockPos: start_game.go 924, marshal 924, start_game.go 975, marshal 975. En el repo, proto924 todavía asume lo contrario: packet.go, protocol.go.
+Alto: sí, hay más diferencias wire reales aparte de StartGame y SetSpawnPosition. La comparación amplia entre gophertunnel v1.54.1-... y v1.56.2 mostró cambios relevantes en InventorySlot, ActorEvent, LevelSoundEvent, PlaySound, ServerBoundDiagnostics, UpdateClientInputLocks, UpdateClientOptions, ClientMovementPredictionSync, JigsawStructureData, ServerJoinInformation, UseItemTransactionData, DimensionDefinition y varios IDs/payloads nuevos.
+Alto: el repo hoy solo cubre una parte de esas diferencias. proto924 maneja exclusión de paquetes nuevos, BlockPos 924, ItemInstanceNew, PlayerEnchantOptions y el wrapper de SetActorData: protocol.go, writer.go, reader.go. No encontré adaptadores para los otros deltas wire mencionados.
+Medio: SetSpawnPosition sí difiere upstream, pero tu override global de BlockPos probablemente ya lo cubre sin wrapper dedicado. En 924 usa UBlockPos y en 975 usa BlockPos: set_spawn_position.go 924, set_spawn_position.go 975, y tu writer/reader 924 reescriben precisamente ese formato: writer.go, reader.go.
+Medio: SetActorData no aparece como diferencia wire real entre ambas versiones; cambió el tipo Go del metadata, pero el Marshal es igual: set_actor_data.go 924, set_actor_data.go 975.
+Qué Confirmé
+
+Si por “Dragonfly” te refieres a la base Bedrock del ecosistema df-mc/gophertunnel: no, no hay solo dos diferencias. Hay varias más con impacto real en el wire.
+La afirmación de que StartGame era “idéntico” quedó descartada con evidencia del código fuente.
+SetActorData no es una buena explicación como delta de versión entre 924 y 975; la evidencia fuerte apunta más a StartGame y a otros paquetes que aún no estás adaptando.
+Diferencias Más Importantes Que Siguen Sin Cubrir
+
+StartGame: además de ForceExperimentalGameplay, también cambió la estructura interna de ServerJoinInformation, que en 975 mete UUIDs y optionals adicionales: server_join_information.go 924, server_join_information.go 975.
+InventorySlot y MobEquipment: parte del cambio parece absorbido por ItemInstanceNew -> ItemInstance, pero no hay conversión explícita para optionals nuevos del paquete.
+ActorEvent, LevelSoundEvent, PlaySound, UpdateClientInputLocks, UpdateClientOptions, ClientMovementPredictionSync: no vi manejo específico en proto924, así que si el backend los emite en un formato cambiado, hoy pasarían casi crudos.
+ServerBoundDiagnostics y algunos IDs nuevos: varios ya se excluyen, pero no todos los cambios de payload de paquetes existentes están contemplados.
+Conclusión
+
+Confirmado: sí hay más diferencias wire relevantes entre 924 y 975 que las que estaban mirando.
+Confirmado: StartGame es una diferencia real y hoy el repo la está tratando como si no lo fuera.
+Confirmado: SetSpawnPosition cambió upstream, pero probablemente ya queda cubierto por tu reader/writer 924.
+Confirmado: SetActorData no destaca como diferencia wire entre versiones; perseguirlo como delta principal ya no tiene mucho sustento.
+Siguiente Paso Correcto
+
+Primero corregir StartGame con un wrapper/Marshal 924 real en vez de dejar pasar el packet.StartGame moderno.
+
+Dentro de ese wrapper, convertir o vaciar explícitamente ForceExperimentalGameplay y ServerJoinInformation.
+
+Después, revisar los paquetes activos en el tramo login/spawn que todavía pasan sin adaptación: PlaySound, ActorEvent, LevelSoundEvent, UpdateClientInputLocks, UpdateClientOptions y ClientMovementPredictionSync.
+
+Si quieres, en el siguiente paso te hago una lista exacta de “qué wrappers/conversiones hay que implementar ya” ordenada por prioridad para el bug actual 924 -> 975.
+
+bien procedamos
+21:29
+Used skill 1 time
+Voy a ejecutar sobre el camino ya validado: primero cierro StartGame 924 real, después añado pruebas dirigidas y recién ahí verifico si quedan más deltas activos en el flujo de login/spawn.
+
+Used skill 1 time
+Launched skill
+writing-plans
+Use when you have a spec or requirements for a multi-step task, before touching code
+Plan corto:
+
+Reproducir el delta exacto de StartGame 924 <-> 975.
+
+Implementar un wrapper 924 real para StartGame y cubrirlo con tests.
+
+Revisar el flujo login/spawn para detectar el siguiente paquete con delta wire no cubierto.
+
+Used skill 1 time
+Launched skill
+solid
+Use this skill when writing code, implementing features, refactoring, planning architecture, designing systems, reviewing code, or debugging. This skill transforms junior-level code into senior-engineer quality software through SOLID principles, TDD, clean code practices, and professional software design.
+Thought
+Estoy bajando al nivel de implementación: primero reviso cómo están estructurados los tests actuales de proto924 para añadir uno que falle por el delta real de StartGame, y después hago el cambio mínimo.
+
+Read 3 files
+Ya tengo el hueco exacto: los tests actuales validan GameVersion, pero no cubren la diferencia wire de StartGame. Ahora voy a añadir una prueba que obligue a serializar en formato 924 y que falle con la implementación actual.
+
+Read 1 file, Searched files 3 times
+Antes de editar, estoy comprobando una pieza clave: si StartGame del login realmente pasa por la capa proto924 o si hay que corregir además el bootstrap fuera del traductor de paquetes.
+
+Searched files 2 times
+Encontré algo más importante que el wrapper de traductor: el StartGame del login no pasa por ConvertFromLatest, sale desde StartGameTimeout(gameData). Si eso se confirma en gophertunnel, el fix real va a estar en cómo PrepareGameData alimenta ese StartGame o en la capa de protocolo/writer, no en el bridge de packets común.
+
+Read 2 files, Searched files 2 times
+Acaba de salir una hipótesis más fuerte que StartGame: StartGameTimeout() de gophertunnel escribe JigsawStructureData, VoxelShapes e ItemRegistry antes/después del StartGame, y esos tres son justamente paquetes que 924 no soporta. Voy a verificar si al escribirlos al cliente 924 hoy se cuelan tal cual.
+
+Read 3 files, Searched files 1 time
+Voy a meter primero el test de wire para StartGame con un caso no trivial: ForceExperimentalGameplay presente y ServerJoinInformation poblado. Ese caso debería fallar con la implementación actual si de verdad estamos emitiendo formato 975.
+
+Edited 1 file
+El test ya está puesto para obligarnos a probar el wire real. Ahora lo corro aislado para ver si falla por comportamiento, o si primero hay que ajustar un detalle del helper.
+
+Ran 1 command
+El test no falló todavía por lógica, sino por dos detalles del helper: IO no expone UBlockPos y usé una constante NBT incorrecta. Corrijo eso y vuelvo a correrlo para obtener la falla real de comportamiento.
+
+Edited 1 file, Ran 1 command
+Ya tengo la falla real y el diff deja claro dónde se rompe: el actual usa Optional[bool] y la estructura nueva de ServerJoinInformation, mientras el expected usa el formato 924. Ahora implemento el wrapper mínimo para cerrar exactamente ese delta.
+
+Creating files...
+Created
+1 file
+start_game.go
++202
+-0
+
+
+
+Leyendo los txt, el documento .trae y el código relacionado con el error de SetActorData.
+
+Revisando el estado actual del código y el resto de la conversación para interpretar los logs nuevos.
+
+Contexto (txt + .trae)
+Están construyendo un proxy Bedrock multi-versión estilo ViaVersion. El plan en .trae/documents/bedrock-multiversion-serio.md ya está en gran parte implementado:
+
+Catálogo central, Bridge por sesión, metadata de backend, discovery, bootstrap
+Adaptadores 924 ↔ 975 en protocol/proto924/
+Objetivo: cliente y backend en versiones distintas sin hacks en main.go/session/
+Bug activo: cliente 1.26.2 (924) contra backend 975 — entra, hace spawn, y se cae ~1 s después.
+
+Qué descubrieron en la depuración (conversation2)
+Hipótesis	Resultado
+SetActorData con EntityProperties/Tick extra
+Descartada — wrapper proto924.SetActorData no movió el punto de crash
+SetActorData como delta wire 924↔975
+Descartada — struct/Marshal idénticos en gophertunnel
+Formato wire distinto en login/bootstrap
+Confirmada — StartGame, SetSpawnPosition, y otros paquetes
+StartGameTimeout() bypass del bridge
+Crítico — el login no pasa por ConvertFromLatest
+Se empezó protocol/proto924/start_game.go con Marshal 924 real (ForceExperimentalGameplay como bool, ServerJoinInformation legacy), pero la conversación se cortó ahí.
+
+Qué dicen tus logs nuevos (22:33:21)
+Mismo patrón que antes, con más detalle:
+
+#1-#5  → BiomeDefinitionList, AvailableActorIdentifiers, SetSpawnPosition, SetTime, SetDifficulty
+#6     → SetActorData runtime=12, 11 claves de metadata (spawn completo del jugador)
+#7-~70 → SetActorData runtime=12, solo clave 7:int16 (rotación de cabeza, ~60 veces)
+CRASH  → last S→C written = *proto924.SetActorData
+Interpretación de runtime=12:
+
+Las claves [0:int64, 1:int32, 3:uint8, 4:string, 7:int16, 37:int64, 38:float32, 42:int16, 53:float32, 54:float32, 81:uint8] encajan con metadata de jugador (flags, nametag, rotación, campos de skin/postura). No es una entidad random del mundo.
+
+Por qué no aparece entity=...:
+
+trackEntityTypes solo ve AddActor/AddPlayer en el loop S→C post-login. El jugador local probablemente se registró durante StartGameTimeout/DoSpawn, antes de que arranque handlePackets. Por eso entityTypes[12] está vacío aunque sea el player.
+
+Lo importante: el crash sigue coincidiendo con SetActorData, pero eso no prueba que sea la causa — el cliente ya puede estar roto desde el login y solo revienta cuando llega el flood de metadata (sobre todo la clave 81:uint8, que puede ser un índice que 924 no entiende).
+
+Diagnóstico actual
+StartGame formato 975? + Jigsaw/Voxel/ItemRegistry?
+BiomeDefinitionList, SetSpawnPosition, etc.
+traducidos (SetSpawnPosition OK via BlockPos override)
+SetActorData runtime=12 (player metadata)
+proto924.SetActorData
+posible estado inválido aquí
+handlePackets post-login — SÍ pasa por Bridge
+disconnect (context canceled)
+Cliente 924
+Portal
+Backend 975
+El foco ya no debería estar en el wrapper de SetActorData. Los sospechosos fuertes son:
+
+StartGame del login — escrito por StartGameTimeout() sin pasar por downgradeStartGame(), posiblemente en formato 975
+Paquetes post-StartGame excluidos — JigsawStructureData, VoxelShapes, ItemRegistry enviados durante login y dropeados solo en el bridge post-login
+Metadata index 81 — posible campo nuevo que 924 no tolera (filtrar en downgrade)
+Estado del código vs. lo que falta
+Pieza	Estado
+Arquitectura multi-versión
+Implementada
+proto924.StartGame wrapper
+Existe en código, pero login no lo usa
+PrepareGameData bootstrap
+Solo limpia GameData, no reescribe wire
+SetActorData wrapper
+Hecho, no resuelve el crash
+Fix real del login
+Pendiente
+Siguiente paso concreto
+Interceptar el path de login para que el StartGame que sale de StartGameTimeout use el Marshal 924 real (o pasar por el bridge antes de escribir al cliente), y dropear JigsawStructureData/VoxelShapes/ItemRegistry en ese mismo path.
+
+¿Quieres que implemente ese fix del login ahora? Es el cambio con más probabilidad de resolver el crash que estás viendo.
+
+
+Investigando cómo fluye el login y dónde interceptar StartGameTimeout para aplicar el formato 924 y filtrar paquetes no soportados.
+
+Encontré el bug: ItemRegistry se estaba dropeando incorrectamente — el login 924 sí lo necesita. Corrigiendo eso e implementando la capa de bootstrap de login.
+
+Qué se hizo
+Bug principal: ItemRegistry se dropeaba por error
+Al comparar gophertunnel 924 vs 975, el login 924 sí incluye ItemRegistry (después de StartGame). Solo JigsawStructureData y VoxelShapes son nuevos en el login 975.
+
+Estábamos dropeando ItemRegistry en ExcludedPackets, así que el cliente 924 entraba sin definiciones de items — estado inválido que encaja con el crash posterior en SetActorData.
+
+Fix: sacar IDItemRegistry de ExcludedPackets.
+
+Capa de login bootstrap (protocol/login_bootstrap.go)
+BuildLoginBootstrapPackets() — replica la secuencia exacta de StartGameTimeout
+TranslateLoginBootstrap() — convierte vía bridge
+StartGameClientTimeout() — valida la conversión antes del handshake de spawn y delega a gophertunnel
+Session
+login() usa StartGameClientTimeout en lugar de StartGameTimeout directo
+Tras login exitoso, registra entityTypes[runtime] = "player:nombre" desde GameData (para que los logs de SetActorData muestren entity=player:...)
+Tests actualizados
+Todos en verde (go test ./...).
+
+Secuencia de login corregida (924 ← 975)
+Paquete	Antes	Ahora
+JigsawStructureData
+drop ✓
+drop ✓
+VoxelShapes
+drop ✓
+drop ✓
+StartGame
+→ proto924.StartGame ✓
+→ proto924.StartGame ✓
+ItemRegistry
+drop ✗
+pasa ✓
+Cómo probar
+Rebuild: go build -o portal.exe ./examples/main.go
+Conecta cliente 1.26.2 al proxy con backend 975
+En logs deberías ver login: StartGameClientTimeout succeeded y los [S→C][924] SetActorData con entity=player:TuNombre
+Si sigue cayendo, pégame los logs nuevos — con ItemRegistry restaurado y el tracking del player deberíamos tener mucha más señal.

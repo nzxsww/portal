@@ -30,3 +30,33 @@ func (b *SplitLoadBalancer) FindServer(*Session) (srv *server.Server) {
 	}
 	return srv
 }
+
+// DefaultLoadBalancer is a simple load balancer that always returns a specific server by name,
+// or the first registered server if the name is empty. It is used when the load balancer is disabled.
+type DefaultLoadBalancer struct {
+	registry *server.Registry
+	name     string
+}
+
+// NewDefaultLoadBalancer creates a default load balancer with the provided server registry and
+// optional server name. If name is empty, the first registered server is used.
+func NewDefaultLoadBalancer(registry *server.Registry, name string) *DefaultLoadBalancer {
+	return &DefaultLoadBalancer{registry: registry, name: name}
+}
+
+// FindServer returns the server with the configured name, or the first registered server if the
+// name is empty. Returns nil if no servers are registered.
+func (b *DefaultLoadBalancer) FindServer(*Session) *server.Server {
+	if b.name != "" {
+		for _, s := range b.registry.Servers() {
+			if s.Name() == b.name {
+				return s
+			}
+		}
+		return nil
+	}
+	for _, s := range b.registry.Servers() {
+		return s
+	}
+	return nil
+}

@@ -4,10 +4,11 @@ import (
 	"errors"
 	"github.com/paroxity/portal/event"
 	"github.com/sandertv/gophertunnel/minecraft"
-	"github.com/sandertv/gophertunnel/minecraft/protocol"
+	goprotocol "github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 	"net"
 	"sync"
+	"time"
 )
 
 // handlePackets handles the packets sent between the client and the server. Processes such as runtime
@@ -18,18 +19,24 @@ func handlePackets(s *Session) {
 		for {
 			pk, err := s.Conn().ReadPacket()
 			if err != nil {
+				s.logPacketTrace("[C→S] closing session.")
 				if !errors.Is(err, net.ErrClosed) {
-					s.log.Errorf("failed to read packet from connection: %v", err)
+					s.log.Errorf("[C→S] failed to read packet from connection: %v", err)
+				} else {
+					s.log.Debugf("[C→S] client disconnected normally: %v", err)
 				}
 				return
 			}
-			s.translatePacket(pk)
+			s.trace.recordClientRead(pk)
+			if s.SessionTranslator != nil {
+				s.SessionTranslator.TranslatePacket(pk)
+			}
 
 			switch pk := pk.(type) {
 			case *packet.BookEdit:
 				pk.XUID = ""
 			case *packet.PlayerAction:
-				if pk.ActionType == protocol.PlayerActionDimensionChangeDone {
+				if pk.ActionType == goprotocol.PlayerActionDimensionChangeDone {
 					if s.transferring.Load() {
 						s.serverMu.Lock()
 						gameData := s.tempServerConn.GameData()
@@ -49,29 +56,44 @@ func handlePackets(s *Session) {
 							w.Done()
 						}()
 
-						_ = s.conn.WritePacket(&packet.MovePlayer{
-							EntityRuntimeID: s.originalRuntimeID,
+						if err := s.writeClientPacket(&packet.MovePlayer{
+							EntityRuntimeID: s.SessionTranslator.OriginalRuntimeID(),
 							Position:        gameData.PlayerPosition,
 							Pitch:           gameData.Pitch,
 							Yaw:             gameData.Yaw,
 							Mode:            packet.MoveModeReset,
-						})
-
-						_ = s.conn.WritePacket(&packet.LevelEvent{EventType: packet.LevelEventStopRaining, EventData: 10000})
-						_ = s.conn.WritePacket(&packet.LevelEvent{EventType: packet.LevelEventStopThunderstorm})
-						_ = s.conn.WritePacket(&packet.SetDifficulty{Difficulty: uint32(gameData.Difficulty)})
-						_ = s.conn.WritePacket(&packet.GameRulesChanged{GameRules: gameData.GameRules})
-						_ = s.conn.WritePacket(&packet.SetPlayerGameType{GameType: gameData.PlayerGameMode})
+						}); err != nil {
+							return
+						}
+						if err := s.writeClientPacket(&packet.LevelEvent{EventType: packet.LevelEventStopRaining, EventData: 10000}); err != nil {
+							return
+						}
+						if err := s.writeClientPacket(&packet.LevelEvent{EventType: packet.LevelEventStopThunderstorm}); err != nil {
+							return
+						}
+						if err := s.writeClientPacket(&packet.SetDifficulty{Difficulty: uint32(gameData.Difficulty)}); err != nil {
+							return
+						}
+						if err := s.writeClientPacket(&packet.GameRulesChanged{GameRules: gameData.GameRules}); err != nil {
+							return
+						}
+						if err := s.writeClientPacket(&packet.SetPlayerGameType{GameType: gameData.PlayerGameMode}); err != nil {
+							return
+						}
 
 						w.Wait()
 
 						_ = s.serverConn.Close()
 
 						s.serverConn = s.tempServerConn
+						s.bridge = s.tempBridge
 						s.tempServerConn = nil
+						s.tempBridge = nil
 						s.serverMu.Unlock()
 
-						s.updateTranslatorData(gameData)
+						if s.SessionTranslator != nil {
+							s.SessionTranslator.UpdateGameData(gameData)
+						}
 
 						s.transferring.Store(false)
 						s.postTransfer.Store(true)
@@ -95,11 +117,19 @@ func handlePackets(s *Session) {
 			s.handler().HandleServerBoundPacket(ctx, pk)
 
 			ctx.Continue(func() {
-				_ = s.ServerConn().WritePacket(pk)
+				outPackets := s.translateToBackend(pk)
+				s.trace.recordBackendTranslation(pk, outPackets)
+				for _, out := range outPackets {
+					if err := s.writeBackendPacket(out); err != nil {
+						return
+					}
+				}
 			})
 		}
 	}()
 
+	var serverPkCount int
+	spawnTime := time.Now()
 	go func() {
 		for {
 			conn := s.ServerConn()
@@ -108,6 +138,8 @@ func handlePackets(s *Session) {
 				if conn != s.ServerConn() {
 					continue
 				}
+				s.logPacketTrace("[S→C] closing session.")
+				s.log.Errorf("[S→C #%d] failed to read packet from server %s: %v", serverPkCount, s.Server().Name(), err)
 				ctx := event.C()
 				s.handler().HandleServerDisconnect(ctx, err)
 
@@ -116,7 +148,7 @@ func handlePackets(s *Session) {
 					c = true
 					if disconnect, ok := errors.Unwrap(err).(minecraft.DisconnectError); ok {
 						s.log.Debugf(disconnect.Error())
-						_ = s.conn.WritePacket(&packet.Disconnect{Message: disconnect.Error()})
+						_ = s.writeClientPacket(&packet.Disconnect{Message: disconnect.Error()})
 					}
 					s.Close()
 				})
@@ -125,53 +157,106 @@ func handlePackets(s *Session) {
 				}
 				continue
 			}
-			s.translatePacket(pk)
-
-			switch pk := pk.(type) {
-			case *packet.AddActor:
-				s.entities.Add(pk.EntityUniqueID)
-			case *packet.AddItemActor:
-				s.entities.Add(pk.EntityUniqueID)
-			case *packet.AddPainting:
-				s.entities.Add(pk.EntityUniqueID)
-			case *packet.AddPlayer:
-				s.entities.Add(pk.AbilityData.EntityUniqueID)
-			case *packet.BossEvent:
-				if pk.EventType == packet.BossEventShow {
-					s.bossBars.Add(pk.BossEntityUniqueID)
-				} else if pk.EventType == packet.BossEventHide {
-					s.bossBars.Remove(pk.BossEntityUniqueID)
-				}
-			case *packet.MobEffect:
-				if pk.Operation == packet.MobEffectAdd {
-					s.effects.Add(pk.EffectType)
-				} else if pk.Operation == packet.MobEffectRemove {
-					s.effects.Remove(pk.EffectType)
-				}
-			case *packet.PlayerList:
-				if pk.ActionType == packet.PlayerListActionAdd {
-					for _, e := range pk.Entries {
-						s.playerList.Add(e.UUID)
-					}
-				} else {
-					for _, e := range pk.Entries {
-						s.playerList.Remove(e.UUID)
-					}
-				}
-			case *packet.RemoveActor:
-				s.entities.Remove(pk.EntityUniqueID)
-			case *packet.RemoveObjective:
-				s.scoreboards.Remove(pk.ObjectiveName)
-			case *packet.SetDisplayObjective:
-				s.scoreboards.Add(pk.ObjectiveName)
+			serverPkCount++
+			s.trace.recordServerRead(pk)
+			if serverPkCount <= 5 || time.Since(spawnTime) < 3*time.Second {
+				s.log.Debugf("[S→C #%d] %T: ID=%d", serverPkCount, pk, pk.ID())
 			}
+			s.trackEntityTypes(pk)
+			outPackets := s.translateToClient(pk)
+			s.trace.recordClientTranslation(pk, outPackets)
+			for _, out := range outPackets {
+				if chunk, ok := out.(*packet.LevelChunk); ok {
+					handled, write, action := s.chunks.handle(chunk)
+					if action != "" {
+						s.log.Debugf("[S→C #%d] debug chunk %s pos=%s dim=%d subchunks=%d raw=%d -> %s",
+							serverPkCount, action, chunkPositionLabel(chunk.Position), chunk.Dimension, chunk.SubChunkCount, len(chunk.RawPayload), packetTraceSummary(handled))
+					}
+					if !write {
+						continue
+					}
+					out = handled
+				}
+				s.trackClientBoundPacket(out)
+				s.debugClientBoundPacket(out)
 
-			ctx := event.C()
-			s.handler().HandleClientBoundPacket(ctx, pk)
+				ctx := event.C()
+				s.handler().HandleClientBoundPacket(ctx, out)
 
-			ctx.Continue(func() {
-				_ = s.Conn().WritePacket(pk)
-			})
+				ctx.Continue(func() {
+					_ = s.writeClientPacket(out)
+				})
+			}
 		}
 	}()
+}
+
+func (s *Session) translateToBackend(pk packet.Packet) []packet.Packet {
+	// The client read loop already normalizes session-specific IDs once before
+	// invoking handlers. This function only performs protocol bridging.
+	if s.bridge == nil {
+		return []packet.Packet{pk}
+	}
+	packets := s.bridge.ToBackend(pk, s.Conn())
+	if len(packets) == 0 {
+		s.log.Debugf("[C→S] translation dropped %s", packetTraceSummary(pk))
+	} else if len(packets) > 1 {
+		s.log.Debugf("[C→S] translation split %s", translationLabel(pk, packets))
+	}
+	return packets
+}
+
+func (s *Session) translateToClient(pk packet.Packet) []packet.Packet {
+	// No-op: server→client translation is delegated to the gophertunnel
+	// clientConn, which calls conn.Proto().ConvertFromLatest(pk, conn) on every
+	// WritePacket. Running the bridge here in addition to that would apply
+	// Downgrade twice per packet — once against the source (975) runtime IDs and
+	// then again on the already-translated (924) ones, which corrupts the
+	// output (see the LevelChunk palette double-remap issue).
+	//
+	// bridge.ToBackend is still wired up in translateToBackend because the
+	// backend Conn uses proto975 whose ConvertFromLatest is an identity: we
+	// need to upgrade client→backend packets ourselves.
+	return []packet.Packet{pk}
+}
+
+func (s *Session) trackClientBoundPacket(pk packet.Packet) {
+	switch pk := pk.(type) {
+	case *packet.AddActor:
+		s.entities.Add(pk.EntityUniqueID)
+	case *packet.AddItemActor:
+		s.entities.Add(pk.EntityUniqueID)
+	case *packet.AddPainting:
+		s.entities.Add(pk.EntityUniqueID)
+	case *packet.AddPlayer:
+		s.entities.Add(pk.AbilityData.EntityUniqueID)
+	case *packet.BossEvent:
+		if pk.EventType == packet.BossEventShow {
+			s.bossBars.Add(pk.BossEntityUniqueID)
+		} else if pk.EventType == packet.BossEventHide {
+			s.bossBars.Remove(pk.BossEntityUniqueID)
+		}
+	case *packet.MobEffect:
+		if pk.Operation == packet.MobEffectAdd {
+			s.effects.Add(pk.EffectType)
+		} else if pk.Operation == packet.MobEffectRemove {
+			s.effects.Remove(pk.EffectType)
+		}
+	case *packet.PlayerList:
+		if pk.ActionType == packet.PlayerListActionAdd {
+			for _, e := range pk.Entries {
+				s.playerList.Add(e.UUID)
+			}
+		} else {
+			for _, e := range pk.Entries {
+				s.playerList.Remove(e.UUID)
+			}
+		}
+	case *packet.RemoveActor:
+		s.entities.Remove(pk.EntityUniqueID)
+	case *packet.RemoveObjective:
+		s.scoreboards.Remove(pk.ObjectiveName)
+	case *packet.SetDisplayObjective:
+		s.scoreboards.Add(pk.ObjectiveName)
+	}
 }

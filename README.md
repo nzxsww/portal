@@ -39,3 +39,43 @@ directory as the program.
     - **required**: Determines if players are required to download the resource packs before connecting
     - **directory**: The directory to load resource packs from. They can be directories, .zip files or .mcpack files
     - **encryption_keys**: A map of resource pack UUIDs to their encryption key
+- **load_balancer**
+    - **enabled**: When true, players are distributed across registered servers. When false, all players join the default server
+    - **default**: Server name to use when the load balancer is disabled
+- **servers**: Backend servers registered automatically at startup (no socket registration required)
+    - **name**: Unique server identifier
+    - **address**: Backend address in `ip:port` format
+    - **protocol_id**: Explicit Bedrock protocol ID (for example `924` for 1.26.2 or `975` for 1.26.20)
+    - **game_version**: Human-readable version string used to resolve the protocol when `protocol_id` is omitted
+    - **discover_protocol**: When true and no protocol is configured, the proxy probes supported protocol versions on dial and caches the result
+
+### Multi-version support
+
+Portal accepts clients and backends on different Bedrock protocol versions. The proxy translates packets per session using a version bridge (similar in spirit to ViaVersion).
+
+Supported protocol versions are registered in the protocol catalog (currently **924** / 1.26.2 and **975** / 1.26.20). Each backend should declare its version via `protocol_id` or `game_version` in config or in the socket `RegisterServer` packet.
+
+Example `config.json` excerpt:
+
+```json
+{
+  "network": {
+    "address": ":19132",
+    "disable_authentication": true
+  },
+  "load_balancer": {
+    "enabled": false,
+    "default": "lobby"
+  },
+  "servers": [
+    {
+      "name": "lobby",
+      "address": "127.0.0.1:19140",
+      "protocol_id": 975,
+      "game_version": "1.26.20"
+    }
+  ]
+}
+```
+
+When `discover_protocol` is enabled on a server without an explicit version, the proxy tries supported protocol versions in order until one connects successfully.

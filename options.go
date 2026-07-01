@@ -2,6 +2,7 @@ package portal
 
 import (
 	"github.com/paroxity/portal/internal"
+	"github.com/paroxity/portal/protocol"
 	"github.com/paroxity/portal/session"
 	"github.com/sandertv/gophertunnel/minecraft"
 )
@@ -30,4 +31,7 @@ type Options struct {
 	// returned before the login handshake is completed, allowing the caller to set a Handler on the session
 	// and call Login() manually.
 	AutoLogin *bool
+
+	// Protocols is the catalog of supported Bedrock protocol versions.
+	Protocols *protocol.Chain
 }

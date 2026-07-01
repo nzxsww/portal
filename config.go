@@ -28,6 +28,8 @@ type Config struct {
 		// It is recommended that this is always set to true in order to prevent possible attack vectors, however if any
 		// non-malicious clients are reaching these limits, you may want to disable it.
 		ReaderLimits bool `json:"reader_limits"`
+		// DisableAuthentication determines if the proxy should bypass Xbox Live / OIDC authentication checks.
+		DisableAuthentication bool `json:"disable_authentication"`
 	} `json:"network"`
 	// Logger holds settings related to the logging aspects of the proxy.
 	Logger struct {
@@ -51,6 +53,19 @@ type Config struct {
 		// Players is a list of whitelisted players' usernames.
 		Players []string `json:"players"`
 	} `json:"whitelist"`
+	// LoadBalancer holds settings for the load balancer that determines which server players connect to.
+	LoadBalancer struct {
+		// Enabled specifies if the load balancer is active. When enabled, players are distributed
+		// across available servers. When disabled, all players connect to the default server.
+		Enabled bool `json:"enabled"`
+		// Default is the name of the server players should connect to when the load balancer is disabled.
+		// If empty, the first registered server is used.
+		Default string `json:"default,omitempty"`
+	} `json:"load_balancer"`
+	// Servers is a list of backend servers that will be automatically registered when the proxy starts.
+	// Each server has a name and address. This removes the need for external socket connections to
+	// register servers — they are registered directly at startup.
+	Servers []ServerConfig `json:"servers,omitempty"`
 	// ResourcePacks holds settings related to sending resource packs to players.
 	ResourcePacks struct {
 		// Required is if players are required to download the resource packs before connecting.
@@ -62,6 +77,21 @@ type Config struct {
 	} `json:"resource_packs"`
 }
 
+// ServerConfig represents a backend server that can be declared in the config file. It will be registered
+// with the proxy automatically at startup.
+type ServerConfig struct {
+	// Name is the unique name used to identify this server.
+	Name string `json:"name"`
+	// Address is the address of the server in the format "ip:port".
+	Address string `json:"address"`
+	// ProtocolID is the explicit Bedrock protocol version of the backend.
+	ProtocolID int32 `json:"protocol_id,omitempty"`
+	// GameVersion is the human-readable Bedrock version of the backend.
+	GameVersion string `json:"game_version,omitempty"`
+	// DiscoverProtocol enables active backend protocol autodiscovery when ProtocolID is not set.
+	DiscoverProtocol bool `json:"discover_protocol,omitempty"`
+}
+
 // DefaultConfig returns a configuration with the default values filled out.
 func DefaultConfig() (c Config) {
 	c.Network.Address = ":19132"
@@ -71,6 +101,7 @@ func DefaultConfig() (c Config) {
 	c.Logger.Level = "debug"
 	c.PlayerLatency.Report = true
 	c.PlayerLatency.UpdateInterval = 5
+	c.LoadBalancer.Enabled = true
 	c.ResourcePacks.Directory = "resource_packs"
 	return
 }
